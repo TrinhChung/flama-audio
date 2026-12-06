@@ -112,8 +112,7 @@ public class VoiceManager
         string[] defaultVoiceIds = {
             "af_bella", "af_sarah", "am_adam", "am_michael",
             "bf_emma", "bm_george",
-            "zf_xiaobei", "zm_yunjian",
-            "ef_dora", "ff_siwis"
+            "zf_xiaobei", "zm_yunjian"
         };
 
         var rand = new Random(42);

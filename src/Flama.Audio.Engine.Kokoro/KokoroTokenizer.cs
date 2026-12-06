@@ -2,12 +2,17 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace Flama.Audio.Engine.Kokoro;
 
 public class KokoroTokenizer
 {
     private readonly Dictionary<string, int> _vocab = new(StringComparer.Ordinal);
+
+    private static readonly Regex OyBeforeNgRegex = new(@"ɔɪ(?!ŋ)", RegexOptions.Compiled);
+
+    public IReadOnlyDictionary<string, int> Vocab => _vocab;
 
     public KokoroTokenizer(string? configJsonPath = null)
     {
@@ -23,67 +28,166 @@ public class KokoroTokenizer
     {
         if (string.IsNullOrEmpty(phonemes)) return string.Empty;
 
-        return phonemes
+        string normalized = phonemes
             .Replace("aʊ", "W")
             .Replace("aɪ", "I")
             .Replace("eɪ", "A")
             .Replace("oʊ", "O")
             .Replace("əʊ", "Q")
-            .Replace("ɔɪ", "Y")
             .Replace("dʒ", "ʤ")
-            .Replace("tʃ", "ʧ")
             .Replace("ɝ", "ɜɹ")
-            .Replace("ɚ", "əɹ")
-            .Replace("ʔ", "t");
+            .Replace('g', 'ɡ');
+
+        return OyBeforeNgRegex.Replace(normalized, "Y");
     }
 
-    public long[] Tokenize(string phonemes)
+    public long[] Tokenize(string phonemes, bool normalizeAliases = true)
     {
-        var tokens = new List<long> { 0 }; // Start PAD token
-
-        if (!string.IsNullOrEmpty(phonemes))
+        var content = EncodeContentTokens(phonemes, normalizeAliases);
+        if (content.Count > 508)
         {
-            phonemes = NormalizePhonemes(phonemes);
+            content.RemoveRange(508, content.Count - 508);
+        }
 
-            int i = 0;
-            while (i < phonemes.Length)
+        var tokens = new long[content.Count + 2];
+        tokens[0] = 0;
+        content.CopyTo(tokens, 1);
+        tokens[^1] = 0;
+        return tokens;
+    }
+
+    public List<long[]> TokenizeChunked(string phonemes, bool normalizeAliases = true, int maxContentTokens = 508)
+    {
+        var content = EncodeContentTokens(phonemes, normalizeAliases);
+        if (content.Count == 0)
+        {
+            return new List<long[]>();
+        }
+
+        if (maxContentTokens < 1) maxContentTokens = 508;
+
+        var batches = new List<long[]>();
+        int start = 0;
+        while (start < content.Count)
+        {
+            int remaining = content.Count - start;
+            if (remaining <= maxContentTokens)
             {
-                // Try 2-char graphemes first
-                if (i + 1 < phonemes.Length)
+                batches.Add(WrapWithBosEos(content, start, remaining));
+                break;
+            }
+
+            int end = start + maxContentTokens;
+            int minSplit = start + (maxContentTokens / 2);
+            int splitAt = -1;
+
+            // Prefer splitting right after clause/sentence punctuation in the second half of the window
+            for (int i = end - 1; i >= minSplit; i--)
+            {
+                if (IsPausePunctuationToken(content[i]))
                 {
-                    string pair = phonemes.Substring(i, 2);
-                    if (_vocab.TryGetValue(pair, out int pairId))
+                    splitAt = i + 1;
+                    break;
+                }
+            }
+
+            // Otherwise split at the rightmost space token in the second half
+            if (splitAt < 0)
+            {
+                for (int i = end - 1; i >= minSplit; i--)
+                {
+                    if (content[i] == 16)
                     {
-                        tokens.Add(pairId);
-                        i += 2;
-                        if (tokens.Count >= 510) break;
-                        continue;
+                        splitAt = i + 1;
+                        break;
                     }
                 }
+            }
 
-                // Single character
-                string single = phonemes[i].ToString();
-                if (_vocab.TryGetValue(single, out int singleId))
-                {
-                    tokens.Add(singleId);
-                }
-                else if (single == " ")
-                {
-                    tokens.Add(16); // space token in Kokoro config
-                }
-                else
-                {
-                    // Fallback to space token (16)
-                    tokens.Add(16);
-                }
+            if (splitAt <= start)
+            {
+                splitAt = end;
+            }
 
-                i++;
-                if (tokens.Count >= 510) break;
+            batches.Add(WrapWithBosEos(content, start, splitAt - start));
+            start = splitAt;
+            while (start < content.Count && content[start] == 16)
+            {
+                start++;
             }
         }
 
-        tokens.Add(0); // End PAD token
-        return tokens.ToArray();
+        return batches;
+    }
+
+    private List<long> EncodeContentTokens(string phonemes, bool normalizeAliases)
+    {
+        var content = new List<long>();
+        if (string.IsNullOrEmpty(phonemes))
+        {
+            return content;
+        }
+
+        if (normalizeAliases)
+        {
+            phonemes = NormalizePhonemes(phonemes);
+        }
+
+        int i = 0;
+        while (i < phonemes.Length)
+        {
+            if (i + 1 < phonemes.Length)
+            {
+                string pair = phonemes.Substring(i, 2);
+                if (_vocab.TryGetValue(pair, out int pairId))
+                {
+                    AppendTokenCollapsingSpaces(content, pairId);
+                    i += 2;
+                    continue;
+                }
+            }
+
+            string single = phonemes[i].ToString();
+            if (_vocab.TryGetValue(single, out int singleId))
+            {
+                AppendTokenCollapsingSpaces(content, singleId);
+            }
+            else if (single == " ")
+            {
+                AppendTokenCollapsingSpaces(content, 16);
+            }
+            // Drop unknown characters instead of inserting spurious space tokens (16)
+
+            i++;
+        }
+
+        while (content.Count > 0 && content[0] == 16) content.RemoveAt(0);
+        while (content.Count > 0 && content[^1] == 16) content.RemoveAt(content.Count - 1);
+        return content;
+    }
+
+    private static void AppendTokenCollapsingSpaces(List<long> content, long tokenId)
+    {
+        if (tokenId == 16 && (content.Count == 0 || content[^1] == 16))
+        {
+            return;
+        }
+        content.Add(tokenId);
+    }
+
+    private static bool IsPausePunctuationToken(long tokenId) => tokenId is 1 or 2 or 3 or 4 or 5 or 6 or 9 or 10;
+
+    private static long[] WrapWithBosEos(List<long> content, int start, int count)
+    {
+        while (count > 0 && content[start] == 16) { start++; count--; }
+        while (count > 0 && content[start + count - 1] == 16) { count--; }
+        if (count <= 0) return Array.Empty<long>();
+
+        var arr = new long[count + 2];
+        arr[0] = 0;
+        content.CopyTo(start, arr, 1, count);
+        arr[^1] = 0;
+        return arr;
     }
 
     public void LoadFromConfigJson(string configPath)
@@ -126,7 +230,6 @@ public class KokoroTokenizer
             // Lowercase letters
             { "\u1D4A", 42 }, // superset-a ᵊ
             { "a", 43 }, { "b", 44 }, { "c", 45 }, { "d", 46 }, { "e", 47 }, { "f", 48 },
-            { "g", 49 }, // CRITICAL: was missing in previous version
             { "h", 50 }, { "i", 51 },
             { "j", 52 }, { "k", 53 }, { "l", 54 }, { "m", 55 }, { "n", 56 }, { "o", 57 }, { "p", 58 }, { "q", 59 },
             { "r", 60 }, { "s", 61 }, { "t", 62 }, { "u", 63 }, { "v", 64 }, { "w", 65 }, { "x", 66 }, { "y", 67 }, { "z", 68 },
@@ -135,7 +238,6 @@ public class KokoroTokenizer
             { "\u03B2", 75 }, { "\u0254", 76 }, { "\u0255", 77 }, { "\u00E7", 78 },
             { "\u0256", 80 }, { "\u00F0", 81 }, { "\u02A4", 82 }, { "\u0259", 83 },
             { "\u025A", 85 }, { "\u025B", 86 }, { "\u025C", 87 },
-            { "\u025D", 87 }, // Map stressed-ER phoneme (ɝ) to same slot as ɜ
             { "\u025F", 90 },
             { "\u0261", 92 }, { "\u0265", 99 }, { "\u0268", 101 }, { "\u026A", 102 }, { "\u029D", 103 },
             { "\u026F", 110 }, { "\u0270", 111 }, { "\u014B", 112 },

@@ -245,11 +245,11 @@ public partial class MainWindow : Window
             TestLanguageComboBox.Items.Add(new ComboBoxItem { Content = "🇺🇸 Tiếng Anh - Mỹ (English US)", Tag = "en-US" });
             TestLanguageComboBox.Items.Add(new ComboBoxItem { Content = "🇬🇧 Tiếng Anh - Anh (English UK)", Tag = "en-GB" });
             TestLanguageComboBox.Items.Add(new ComboBoxItem { Content = "🇨🇳 Tiếng Trung (Mandarin Chinese)", Tag = "zh-CN" });
-            TestLanguageComboBox.Items.Add(new ComboBoxItem { Content = "🇪🇸 Tiếng Tây Ban Nha (Spanish)", Tag = "es-ES" });
-            TestLanguageComboBox.Items.Add(new ComboBoxItem { Content = "🇫🇷 Tiếng Pháp (French)", Tag = "fr-FR" });
-            TestLanguageComboBox.Items.Add(new ComboBoxItem { Content = "🇮🇳 Tiếng Hindi", Tag = "hi-IN" });
-            TestLanguageComboBox.Items.Add(new ComboBoxItem { Content = "🇮🇹 Tiếng Ý (Italian)", Tag = "it-IT" });
-            TestLanguageComboBox.Items.Add(new ComboBoxItem { Content = "🇧🇷 Tiếng Bồ Đào Nha (Portuguese)", Tag = "pt-BR" });
+
+
+
+
+
             _isPopulatingLanguages = false;
             TestLanguageComboBox.SelectedIndex = 0;
         }

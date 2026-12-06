@@ -147,7 +147,7 @@ public class ChinesePackInstaller
         {
             "# Flama Audio High Precision Chinese Lexicon",
             "有的\tyou3 de5",
-            "得不到\tde5 bu5 dao4",
+            "得不到\tde2 bu5 dao4",
             "东西\tdong1 xi5",
             "时候\tshi2 hou5",
             "事情\tshi4 qing5",
@@ -183,7 +183,7 @@ public class ChinesePackInstaller
             "钥匙\tyao4 shi5",
             "玻璃\tbo1 li5",
             "精神\tjing1 shen5",
-            "编辑\tbian1 ji5",
+            "编辑\tbian1 ji2",
             "结实\tjie1 shi5",
             "聪明\tcong1 ming5",
             "糊涂\thu2 tu5",

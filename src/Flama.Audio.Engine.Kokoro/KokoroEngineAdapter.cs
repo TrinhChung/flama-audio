@@ -63,8 +63,12 @@ public class KokoroEngineAdapter : ITtsEngineAdapter
 
         foreach (var id in voiceIds)
         {
-            // Exclude Japanese voices from Kokoro (Japanese is handled exclusively by VOICEVOX Engine)
-            if (id.StartsWith("jf_", StringComparison.OrdinalIgnoreCase) || id.StartsWith("jm_", StringComparison.OrdinalIgnoreCase))
+            if (string.IsNullOrEmpty(id)) continue;
+
+            // Only expose voices backed by Kokoro G2P (English US/UK and Mandarin Chinese).
+            // Exclude Japanese (VOICEVOX) and unsupported es/fr/hi/it/pt voices until dedicated G2P exists.
+            char langPrefix = char.ToLowerInvariant(id[0]);
+            if (langPrefix is not ('a' or 'b' or 'z'))
             {
                 continue;
             }

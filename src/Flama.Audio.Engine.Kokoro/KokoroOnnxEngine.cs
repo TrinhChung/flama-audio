@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using Flama.G2P;
 using Flama.G2P.English;
 using Flama.G2P.Chinese;
@@ -28,8 +29,10 @@ public class KokoroOnnxEngine : IDisposable
     private EnglishG2P? _g2p;
     private EnglishG2P? _g2pGb;
     private ChineseG2P? _chineseG2p;
+    private ChineseG2P? _chineseG2pGb;
     private KokoroTokenizer? _tokenizer;
     private VoiceManager? _voiceManager;
+    private bool _helpersInitialized;
 
     private readonly object _initLock = new();
     private string _tokenInputName = "tokens";
@@ -53,35 +56,49 @@ public class KokoroOnnxEngine : IDisposable
         {
             _modelPath = Path.Combine(localDataFolder, "kokoro-v1_0.onnx");
         }
+        else if (File.Exists(Path.Combine(appDirFolder, "kokoro-v1_0.onnx")))
+        {
+            _modelPath = Path.Combine(appDirFolder, "kokoro-v1_0.onnx");
+        }
         else
         {
             _modelPath = Path.Combine(appDirFolder, "kokoro-v1.0.int8.onnx");
         }
 
-        _voicesPath = Path.Combine(localDataFolder, "voices-v1.0.bin");
-        _configPath = Path.Combine(localDataFolder, "config.json");
-        _cmuDictPath = Path.Combine(localDataFolder, "cmudict-0.7b.txt");
+        _voicesPath = ResolveAssetPath(localDataFolder, appDirFolder, "voices-v1.0.bin");
+        _configPath = ResolveAssetPath(localDataFolder, appDirFolder, "config.json");
+        _cmuDictPath = ResolveAssetPath(localDataFolder, appDirFolder, "cmudict-0.7b.txt");
+    }
+
+    private static string ResolveAssetPath(string primaryDir, string fallbackDir, string fileName)
+    {
+        string primary = Path.Combine(primaryDir, fileName);
+        if (File.Exists(primary)) return primary;
+        string fallback = Path.Combine(fallbackDir, fileName);
+        return File.Exists(fallback) ? fallback : primary;
     }
 
     public bool IsModelLoaded => _session != null || File.Exists(_modelPath);
 
     public void Initialize()
     {
-        if (_session != null && _g2p != null) return;
+        if (_session != null && _helpersInitialized) return;
 
         lock (_initLock)
         {
-            if (_session != null && _g2p != null) return; // double-check inside lock
+            if (!_helpersInitialized)
+            {
+                var cmuDict = new CmuDictionary(File.Exists(_cmuDictPath) ? _cmuDictPath : null);
+                _g2p = new EnglishG2P(cmuDict);
+                _g2pGb = new EnglishG2P(cmuDict, british: true);
+                Volatile.Write(ref _chineseG2p, new ChineseG2P(_g2p));
+                Volatile.Write(ref _chineseG2pGb, new ChineseG2P(_g2pGb));
+                _tokenizer = new KokoroTokenizer(File.Exists(_configPath) ? _configPath : null);
+                _voiceManager = new VoiceManager(File.Exists(_voicesPath) ? _voicesPath : null);
+                _helpersInitialized = true;
+            }
 
-            // Initialize helper modules
-            var cmuDict = new CmuDictionary(File.Exists(_cmuDictPath) ? _cmuDictPath : null);
-            _g2p = new EnglishG2P(cmuDict);
-            _g2pGb = new EnglishG2P(cmuDict, british: true);
-            _chineseG2p = new ChineseG2P(_g2p);
-            _tokenizer = new KokoroTokenizer(File.Exists(_configPath) ? _configPath : null);
-            _voiceManager = new VoiceManager(File.Exists(_voicesPath) ? _voicesPath : null);
-
-            if (File.Exists(_modelPath))
+            if (_session == null && File.Exists(_modelPath))
             {
                 var options = new SessionOptions
                 {
@@ -115,7 +132,7 @@ public class KokoroOnnxEngine : IDisposable
             throw new FileNotFoundException($"Kokoro ONNX model file not found at '{_modelPath}'. Please install the Kokoro engine.");
         }
 
-        IG2P g2p = ResolveG2P(language, voiceId);
+        IG2P g2p = ResolveG2P(language, voiceId, text);
 
         var chunks = SplitIntoChunks(text);
         if (chunks.Count <= 1)
@@ -153,30 +170,47 @@ public class KokoroOnnxEngine : IDisposable
             return Array.Empty<float>();
         }
 
-        // 2. IPA Phonemes -> Token IDs
-        long[] tokenIds = _tokenizer!.Tokenize(phonemes);
-        if (tokenIds.Length <= 2)
+        // 2. IPA Phonemes -> Token IDs (split into <=510-token batches if numeric/symbol expansion overflows)
+        var tokenBatches = _tokenizer!.TokenizeChunked(phonemes, normalizeAliases: false);
+        if (tokenBatches.Count == 0)
         {
             return Array.Empty<float>();
         }
 
-        // 3. Get style embedding vector
-        float[] styleVector = _voiceManager!.GetStyleVector(voiceId, tokenIds.Length);
+        if (tokenBatches.Count == 1)
+        {
+            long[] tokenIds = tokenBatches[0];
+            if (tokenIds.Length <= 2) return Array.Empty<float>();
+            float[] styleVector = _voiceManager!.GetStyleVector(voiceId, tokenIds.Length - 2);
+            return RunOnnxInference(tokenIds, styleVector, (float)speed);
+        }
 
-        // 4. ONNX Inference
-        return RunOnnxInference(tokenIds, styleVector, (float)speed);
+        var allSamples = new List<float>();
+        var shortPause = new float[(int)(24000 * 0.06)];
+        foreach (long[] tokenIds in tokenBatches)
+        {
+            if (tokenIds.Length <= 2) continue;
+            float[] styleVector = _voiceManager!.GetStyleVector(voiceId, tokenIds.Length - 2);
+            float[] batchSamples = RunOnnxInference(tokenIds, styleVector, (float)speed);
+            if (batchSamples.Length > 0)
+            {
+                if (allSamples.Count > 0) allSamples.AddRange(shortPause);
+                allSamples.AddRange(batchSamples);
+            }
+        }
+        return allSamples.ToArray();
     }
 
-    private static List<string> SplitIntoChunks(string text, int maxChunkChars = 100)
+    public static List<string> SplitIntoChunks(string text, int maxChunkChars = 100)
     {
         if (string.IsNullOrWhiteSpace(text)) return new List<string>();
         string trimmed = text.Trim();
         if (trimmed.Length <= maxChunkChars) return new List<string> { trimmed };
 
-        // 1. Split on sentence terminators: 。！？!?\n and English period followed by whitespace,
-        //    except after titles, initials and dotted abbreviations ("Mr. Smith", "J. Smith", "e.g. this").
+        // 1. Split on sentence terminators (keeping closing quotes/brackets attached to the sentence),
+        //    except after titles, initials and dotted abbreviations.
         string sentencePattern =
-            @"(?<=[。！？!?\n])(?![。！？!?\n])\s*|(?<=\.)(?<!\b(?:Mr|Mrs|Ms|Dr|Prof|St|Mt|Jr|Sr|Gen|Capt|Sgt|vs|No|e\.g|i\.e|[A-Za-z])\.)(?!\.)\s+";
+            @"(?<=[。！？!?\n][""”'’\)\]\}»》」』]*)(?![。！？!?\n""”'’\)\]\}»》」』])\s*|(?<=\.[""”'’\)\]\}»》」』]*)(?<!\b(?:Mr|Mrs|Ms|Dr|Prof|St|Mt|Jr|Sr|Inc|Ltd|Corp|Ave|Blvd|approx|etc|Gen|Capt|Sgt|vs|No|e\.g|i\.e|[A-Za-z])\.[""”'’\)\]\}»》」』]*)(?!\.)\s+";
         var rawSentences = Regex.Split(trimmed, sentencePattern)
             .Select(s => s.Trim())
             .Where(s => !string.IsNullOrEmpty(s))
@@ -191,8 +225,8 @@ public class KokoroOnnxEngine : IDisposable
             }
             else
             {
-                // Sub-split by clause punctuation: ，, ；; ：:
-                string clausePattern = @"(?<=[，,；;：:])(?![，,；;：:])\s*";
+                // Sub-split by clause punctuation: fullwidth ，；： unconditionally, ASCII ,;: only when followed by whitespace
+                string clausePattern = @"(?<=[，；：])(?![，；：])\s*|(?<=[,;:])(?=\s)\s*";
                 var rawClauses = Regex.Split(sentence, clausePattern)
                     .Select(s => s.Trim())
                     .Where(s => !string.IsNullOrEmpty(s))
@@ -201,8 +235,20 @@ public class KokoroOnnxEngine : IDisposable
                 var currentChunk = new StringBuilder();
                 foreach (var clause in rawClauses)
                 {
-                    if (currentChunk.Length + clause.Length <= maxChunkChars)
+                    int sepLen = 0;
+                    if (currentChunk.Length > 0)
                     {
+                        char prevLast = currentChunk[^1];
+                        char nextFirst = clause[0];
+                        if (prevLast is ',' or ';' or ':' || (prevLast < 0x2E80 && nextFirst < 0x2E80))
+                        {
+                            sepLen = 1;
+                        }
+                    }
+
+                    if (currentChunk.Length + sepLen + clause.Length <= maxChunkChars)
+                    {
+                        if (sepLen == 1) currentChunk.Append(' ');
                         currentChunk.Append(clause);
                     }
                     else
@@ -219,11 +265,7 @@ public class KokoroOnnxEngine : IDisposable
                         }
                         else
                         {
-                            for (int k = 0; k < clause.Length; k += maxChunkChars)
-                            {
-                                int len = Math.Min(maxChunkChars, clause.Length - k);
-                                chunks.Add(clause.Substring(k, len).Trim());
-                            }
+                            SplitLongClauseOnBoundaries(clause, maxChunkChars, chunks);
                         }
                     }
                 }
@@ -237,36 +279,108 @@ public class KokoroOnnxEngine : IDisposable
         return chunks.Count > 0 ? chunks : new List<string> { trimmed };
     }
 
-    private IG2P ResolveG2P(string? language, string voiceId)
+    private static void SplitLongClauseOnBoundaries(string clause, int maxChunkChars, List<string> chunks)
     {
-        if ((language != null && language.Equals("zh-CN", StringComparison.OrdinalIgnoreCase)) ||
-            (voiceId != null && voiceId.StartsWith("z", StringComparison.OrdinalIgnoreCase)))
+        int pos = 0;
+        while (pos < clause.Length)
         {
-            return _chineseG2p!;
+            if (clause.Length - pos <= maxChunkChars)
+            {
+                string tail = clause[pos..].Trim();
+                if (!string.IsNullOrEmpty(tail)) chunks.Add(tail);
+                break;
+            }
+
+            int limit = pos + maxChunkChars;
+            int splitAt = clause.LastIndexOf(' ', limit - 1, maxChunkChars);
+            if (splitAt <= pos)
+            {
+                splitAt = limit;
+                if (char.IsHighSurrogate(clause[splitAt - 1]))
+                {
+                    splitAt--;
+                }
+            }
+
+            string piece = clause[pos..splitAt].Trim();
+            if (!string.IsNullOrEmpty(piece))
+            {
+                chunks.Add(piece);
+            }
+
+            pos = splitAt;
+            while (pos < clause.Length && clause[pos] == ' ') pos++;
         }
-        // British voices (bf_*, bm_*) were trained on misaki's British phoneme set.
-        if ((language != null && language.Equals("en-GB", StringComparison.OrdinalIgnoreCase)) ||
-            (voiceId != null && voiceId.StartsWith("b", StringComparison.OrdinalIgnoreCase)))
-        {
-            return _g2pGb ?? _g2p!;
-        }
-        return _g2p!;
     }
 
-    public bool IsChineseHighPrecisionMode => _chineseG2p?.IsHighPrecisionMode ?? false;
+    public IG2P ResolveG2P(string? language, string? voiceId, string? text = null)
+    {
+        if (!_helpersInitialized)
+        {
+            Initialize();
+        }
+
+        string lang = language?.Trim().Replace('_', '-') ?? string.Empty;
+        if (!string.IsNullOrEmpty(lang))
+        {
+            string primarySubtag = lang.Split('-')[0].ToLowerInvariant();
+            if (primarySubtag is not ("en" or "zh" or "cmn" or "auto"))
+            {
+                throw new NotSupportedException($"Language '{language}' is not supported by Kokoro G2P.");
+            }
+        }
+
+        bool isBritish = lang.StartsWith("en-GB", StringComparison.OrdinalIgnoreCase) ||
+                         lang.StartsWith("en-UK", StringComparison.OrdinalIgnoreCase) ||
+                         (!string.IsNullOrEmpty(voiceId) && voiceId.StartsWith("b", StringComparison.OrdinalIgnoreCase));
+
+        bool isChinese = lang.StartsWith("zh", StringComparison.OrdinalIgnoreCase) ||
+                         lang.StartsWith("cmn", StringComparison.OrdinalIgnoreCase) ||
+                         (!string.IsNullOrEmpty(voiceId) && voiceId.StartsWith("z", StringComparison.OrdinalIgnoreCase)) ||
+                         ContainsCjk(text);
+
+        if (isChinese)
+        {
+            return (isBritish ? Volatile.Read(ref _chineseG2pGb) : Volatile.Read(ref _chineseG2p))!;
+        }
+
+        return isBritish ? (_g2pGb ?? _g2p!) : _g2p!;
+    }
+
+    private static bool ContainsCjk(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return false;
+        foreach (char c in text)
+        {
+            if (c == '\u3007' ||
+                (c >= '\u3400' && c <= '\u4DBF') ||
+                (c >= '\u4E00' && c <= '\u9FFF') ||
+                (c >= '\uF900' && c <= '\uFAFF') ||
+                (c >= '\uD840' && c <= '\uD869'))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public bool IsChineseHighPrecisionMode => Volatile.Read(ref _chineseG2p)?.IsHighPrecisionMode ?? false;
 
     public void ReloadChineseG2p()
     {
         lock (_initLock)
         {
-            if (_chineseG2p != null)
+            if (!_helpersInitialized)
             {
-                _chineseG2p.InitializeLexicon();
+                Initialize();
             }
-            else if (_g2p != null)
-            {
-                _chineseG2p = new ChineseG2P(_g2p);
-            }
+
+            var zhUs = new ChineseG2P(_g2p);
+            zhUs.InitializeLexicon(forceReload: true);
+            var zhGb = new ChineseG2P(_g2pGb);
+
+            Volatile.Write(ref _chineseG2p, zhUs);
+            Volatile.Write(ref _chineseG2pGb, zhGb);
         }
     }
 

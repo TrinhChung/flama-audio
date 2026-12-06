@@ -1,5 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
 using Flama.Audio.Engine.Kokoro;
 using Flama.G2P;
 using Flama.G2P.English;
@@ -189,6 +192,199 @@ public class KokoroEngineTests
         finally
         {
             if (File.Exists(tempFile)) File.Delete(tempFile);
+        }
+    }
+
+    [Fact]
+    public void KokoroTokenizer_PreservesMandarinErAndMisakiPhonemeSequences()
+    {
+        var tokenizer = new KokoroTokenizer();
+
+        // Mandarin ɚ must map to token 85 (not əɹ = 83, 123)
+        long[] erTokens = tokenizer.Tokenize("ɚ↘");
+        Assert.Equal(new long[] { 0, 85, 173, 0 }, erTokens);
+
+        // "awing" = ˈɔɪŋ must keep ɔ(76) + ɪ(102) + ŋ(112), not merge ɔɪ -> Y(41)
+        long[] awingTokens = tokenizer.Tokenize("ˈɔɪŋ");
+        Assert.Equal(new long[] { 0, 156, 76, 102, 112, 0 }, awingTokens);
+
+        // "abbotship" = ˈæbətʃˌɪp must keep t(62) + ʃ(131), not merge tʃ -> ʧ(133)
+        long[] abbotTokens = tokenizer.Tokenize("ˈæbətʃˌɪp");
+        Assert.Contains(62L, abbotTokens);
+        Assert.Contains(131L, abbotTokens);
+        Assert.DoesNotContain(133L, abbotTokens);
+    }
+
+    [Fact]
+    public void KokoroTokenizer_DefaultVocabMatchesConfigAndDropsUnknownChars()
+    {
+        var defaultTokenizer = new KokoroTokenizer();
+        Assert.Equal(114, defaultTokenizer.Vocab.Count);
+        Assert.False(defaultTokenizer.Vocab.ContainsKey("g"));
+        Assert.False(defaultTokenizer.Vocab.ContainsKey("ɝ"));
+
+        string localConfig = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Flama", "Audio", "engines", "kokoro", "config.json");
+        if (File.Exists(localConfig))
+        {
+            var configTokenizer = new KokoroTokenizer(localConfig);
+            Assert.Equal(configTokenizer.Vocab.Count, defaultTokenizer.Vocab.Count);
+            foreach (var (k, v) in configTokenizer.Vocab)
+            {
+                Assert.True(defaultTokenizer.Vocab.TryGetValue(k, out int defVal) && defVal == v, $"Vocab mismatch on '{k}'");
+            }
+        }
+
+        // Unknown symbols must be dropped rather than turned into spurious space token 16
+        long[] unknownTokens = defaultTokenizer.Tokenize("a~b", normalizeAliases: false);
+        Assert.Equal(new long[] { 0, 43, 44, 0 }, unknownTokens);
+    }
+
+    [Fact]
+    public void KokoroTokenizer_TokenizeChunked_SplitsOver510TokensLosslessly()
+    {
+        var tokenizer = new KokoroTokenizer();
+        string longPhonemes = string.Join(", ", Enumerable.Repeat("həlˈO wˈɜɹld", 100));
+
+        var batches = tokenizer.TokenizeChunked(longPhonemes, normalizeAliases: false);
+        Assert.True(batches.Count >= 2);
+        foreach (var batch in batches)
+        {
+            Assert.InRange(batch.Length, 3, 510);
+            Assert.Equal(0L, batch[0]);
+            Assert.Equal(0L, batch[^1]);
+        }
+    }
+
+    [Fact]
+    public async Task KokoroEngineAdapter_ListVoicesAsync_ExcludesUnsupportedLanguages()
+    {
+        var adapter = new KokoroEngineAdapter();
+        var voices = await adapter.ListVoicesAsync();
+
+        Assert.NotEmpty(voices);
+        Assert.Contains(voices, v => v.VoiceId.StartsWith("a", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(voices, v => v.VoiceId.StartsWith("b", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(voices, v => v.VoiceId.StartsWith("z", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(voices, v => "efhijp".Contains(char.ToLowerInvariant(v.VoiceId[0])));
+    }
+
+    [Fact]
+    public void KokoroOnnxEngine_ResolveG2P_HandlesChineseVariantsMixedTextAndUnsupportedLocales()
+    {
+        using var engine = new KokoroOnnxEngine();
+
+        Assert.IsType<ChineseG2P>(engine.ResolveG2P("zh", "af_bella"));
+        Assert.IsType<ChineseG2P>(engine.ResolveG2P("zh-TW", "af_bella"));
+        Assert.IsType<ChineseG2P>(engine.ResolveG2P("zh-Hant", "af_bella"));
+        Assert.IsType<ChineseG2P>(engine.ResolveG2P("zh_CN", "af_bella"));
+        Assert.IsType<ChineseG2P>(engine.ResolveG2P("en-US", "af_bella", "Hello 你好"));
+
+        var gbG2p = Assert.IsType<EnglishG2P>(engine.ResolveG2P("en-GB", "af_bella"));
+        Assert.True(gbG2p.British);
+
+        Assert.Throws<NotSupportedException>(() => engine.ResolveG2P("hi-IN", "af_bella"));
+        Assert.Throws<NotSupportedException>(() => engine.ResolveG2P("es-ES", "af_bella"));
+    }
+
+    [Fact]
+    public void KokoroOnnxEngine_SplitIntoChunks_PreservesNumbersTimesSpacesQuotesAndWordBoundaries()
+    {
+        string timeAndComma = "At 15:30, the count reached 1,234,567, which was far higher than expected before lunch ended, and then everyone cheered loudly.";
+        var chunks = KokoroOnnxEngine.SplitIntoChunks(timeAndComma, maxChunkChars: 100);
+        Assert.Contains(chunks, c => c.Contains("15:30, the"));
+        Assert.Contains(chunks, c => c.Contains("1,234,567,"));
+
+        string quoted = "\"Hello!\" She said. Wait for Mr. Smith at the corner before we leave the building together.";
+        var quoteChunks = KokoroOnnxEngine.SplitIntoChunks(quoted, maxChunkChars: 50);
+        Assert.Equal("\"Hello!\"", quoteChunks[0]);
+        Assert.StartsWith("She said.", quoteChunks[1]);
+
+        string longClause = string.Join(" ", Enumerable.Repeat("wonderful", 15));
+        var wordChunks = KokoroOnnxEngine.SplitIntoChunks(longClause, maxChunkChars: 50);
+        Assert.True(wordChunks.Count >= 3);
+        foreach (string piece in wordChunks)
+        {
+            Assert.True(piece.Length <= 50);
+            Assert.DoesNotContain("wonderfu ", piece);
+            Assert.All(piece.Split(' ', StringSplitOptions.RemoveEmptyEntries), w => Assert.Equal("wonderful", w));
+        }
+    }
+
+    [Fact]
+    public async Task KokoroOnnxEngine_ReloadChineseG2p_IsThreadSafeUnderConcurrentPhonemization()
+    {
+        using var engine = new KokoroOnnxEngine();
+        engine.Initialize();
+
+        var exceptions = new List<Exception>();
+        var readers = Enumerable.Range(0, 4).Select(_ => Task.Run(() =>
+        {
+            try
+            {
+                for (int i = 0; i < 40; i++)
+                {
+                    var g2p = engine.ResolveG2P("zh-CN", "zf_xiaobei");
+                    string ipa = g2p.Phonemize("今天天气很好，我不要去学校。");
+                    Assert.NotEmpty(ipa);
+                }
+            }
+            catch (Exception ex)
+            {
+                lock (exceptions) exceptions.Add(ex);
+            }
+        }));
+
+        var reloader = Task.Run(() =>
+        {
+            try
+            {
+                for (int i = 0; i < 5; i++)
+                {
+                    engine.ReloadChineseG2p();
+                }
+            }
+            catch (Exception ex)
+            {
+                lock (exceptions) exceptions.Add(ex);
+            }
+        });
+
+        await Task.WhenAll(readers.Append(reloader));
+        Assert.Empty(exceptions);
+    }
+
+    [Fact]
+    public void EndToEnd_AllPinyinDictionaryEntries_TokenizeCleanlyIntoKokoroVocab()
+    {
+        var dict = new PinyinDictionary();
+        var tokenizer = new KokoroTokenizer();
+        var emptyDir = Path.Combine(Path.GetTempPath(), "flama_vocab_check_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(emptyDir);
+        try
+        {
+            var zh = new ChineseG2P(customDataDir: emptyDir);
+            int checkedEntries = 0;
+
+            foreach (var (hanzi, _) in dict.AllEntries)
+            {
+                string ipa = zh.Phonemize(hanzi.ToString());
+                Assert.False(string.IsNullOrWhiteSpace(ipa), $"Blank IPA for '{hanzi}'");
+
+                foreach (char ch in ipa)
+                {
+                    Assert.True(tokenizer.Vocab.ContainsKey(ch.ToString()),
+                        $"Character '{ch}' (U+{(int)ch:X4}) in IPA '{ipa}' for Hanzi '{hanzi}' is missing from Kokoro vocab.");
+                }
+                checkedEntries++;
+            }
+
+            Assert.True(checkedEntries > 20000);
+        }
+        finally
+        {
+            Directory.Delete(emptyDir, true);
         }
     }
 }
