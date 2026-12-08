@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using Flama.Audio.Core.Interfaces;
 using Flama.Audio.Core.Models;
+using Flama.Audio.Infrastructure.Services;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
@@ -18,7 +19,7 @@ public static class ApiEndpoints
     public static IEndpointRouteBuilder MapFlamaAudioEndpoints(this IEndpointRouteBuilder endpoints)
     {
         // GET /health
-        endpoints.MapGet("/health", async (IEngineRouter router) =>
+        endpoints.MapGet("/health", async (IEngineRouter router, AppVersionInfo versionInfo) =>
         {
             var adapters = router.GetAllAdapters();
             var engineStatuses = new Dictionary<string, EngineHealth>();
@@ -31,10 +32,16 @@ public static class ApiEndpoints
             {
                 status = "ok",
                 app = "Flama Audio MVP",
-                version = "1.2.0",
+                version = versionInfo.CurrentVersion,
                 port = 4791,
                 engines = engineStatuses
             });
+        });
+
+        // GET /v1/update/status
+        endpoints.MapGet("/v1/update/status", (AppUpdateService updateService) =>
+        {
+            return Results.Ok(updateService.CurrentStatus);
         });
 
         // POST /v1/pairing/start
@@ -61,7 +68,7 @@ public static class ApiEndpoints
         });
 
         // GET /v1/engines
-        endpoints.MapGet("/v1/engines", async (IEngineRouter router) =>
+        endpoints.MapGet("/v1/engines", async (IEngineRouter router, AppVersionInfo versionInfo) =>
         {
             var list = new List<EnginePackageState>();
             foreach (var adapter in router.GetAllAdapters())
@@ -69,7 +76,7 @@ public static class ApiEndpoints
                 var health = await adapter.GetHealthAsync();
                 list.Add(new EnginePackageState(
                     EngineId: adapter.EngineId,
-                    InstalledVersion: health.Version ?? "1.2.0",
+                    InstalledVersion: health.Version ?? versionInfo.CurrentVersion,
                     Status: health.Status,
                     IsAvailable: health.Status == "ready"
                 ));

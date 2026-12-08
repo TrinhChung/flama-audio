@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Linq;
 using System.Net;
 using System.Threading;
@@ -26,6 +27,13 @@ public partial class App : Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        if (SelfUpdateApplier.IsApplyUpdateInvocation(e.Args))
+        {
+            int exitCode = SelfUpdateApplier.RunApplyMode(e.Args);
+            Shutdown(exitCode);
+            return;
+        }
+
         const string mutexName = "Global\\FlamaAudioAppSingleInstanceMutex";
         _singleInstanceMutex = new Mutex(true, mutexName, out bool isNewInstance);
 
@@ -70,7 +78,11 @@ public partial class App : Application
                 options.Listen(IPAddress.Loopback, 4791);
             });
 
+            var appVersionInfo = AppVersionInfo.FromAssembly(typeof(App).Assembly);
+
             builder.Services.AddHttpClient();
+            builder.Services.AddSingleton(appVersionInfo);
+            builder.Services.AddSingleton<AppUpdateService>();
             builder.Services.AddSingleton<IPairingManager, PairingManager>();
             builder.Services.AddSingleton<ITtsEngineAdapter, VoicevoxEngineAdapter>();
             builder.Services.AddSingleton<ITtsEngineAdapter, KokoroEngineAdapter>();
@@ -86,13 +98,98 @@ public partial class App : Application
             var voicevoxInstaller = _webApp.Services.GetRequiredService<VoicevoxEngineInstaller>();
             var kokoroInstaller = _webApp.Services.GetRequiredService<KokoroEngineInstaller>();
             var chinesePackInstaller = _webApp.Services.GetRequiredService<ChinesePackInstaller>();
+            var updateService = _webApp.Services.GetRequiredService<AppUpdateService>();
             _webApp.UseMiddleware<CorsAndPnaMiddleware>();
             _webApp.UseMiddleware<PairingAuthMiddleware>();
             _webApp.MapFlamaAudioEndpoints();
 
             _ = _webApp.RunAsync();
 
-            var mainWindow = new MainWindow(_pairingManager!, engineRouter, voicevoxInstaller, kokoroInstaller, chinesePackInstaller);
+            async Task<bool> ApplyUpdateAndRestartAsync()
+            {
+                if (!updateService.VerifyStagedUpdateReady(out string? stagedPath, out string? verifyError) ||
+                    string.IsNullOrWhiteSpace(stagedPath))
+                {
+                    MessageBox.Show(
+                        verifyError ?? "Chưa có bản cập nhật hợp lệ sẵn sàng cài đặt.",
+                        "Cập nhật Flama Audio",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Warning);
+                    return false;
+                }
+
+                string? currentExe = Environment.ProcessPath;
+                if (!SelfUpdateApplier.CanSelfReplaceExecutable(currentExe, out string? replaceReason))
+                {
+                    MessageBox.Show(
+                        replaceReason ?? "Không thể tự cập nhật tệp thực thi đang chạy.",
+                        "Cập nhật Flama Audio",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Information);
+                    return false;
+                }
+
+                try
+                {
+                    voicevoxInstaller.StopEngineProcess();
+                }
+                catch { }
+
+                if (_webApp != null)
+                {
+                    try
+                    {
+                        using var stopCts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                        await _webApp.StopAsync(stopCts.Token);
+                        await _webApp.DisposeAsync();
+                        _webApp = null;
+                    }
+                    catch { }
+                }
+
+                ReleaseSingleInstanceMutex();
+
+                var startInfo = SelfUpdateApplier.BuildApplyHelperStartInfo(
+                    stagedPath,
+                    currentExe!,
+                    Environment.ProcessId);
+
+                if (Process.Start(startInfo) == null)
+                {
+                    MessageBox.Show(
+                        "Không thể khởi chạy tiến trình cập nhật.",
+                        "Lỗi cập nhật",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Error);
+                    return false;
+                }
+
+                Environment.Exit(0);
+                return true;
+            }
+
+            if (SelfUpdateApplier.HasUpdatedFromMarker(e.Args, out string? updatedFrom))
+            {
+                AppLogStore.Instance.AddLog(
+                    LogSeverity.Info,
+                    "Updater",
+                    $"Flama Audio đã cập nhật thành công lên v{appVersionInfo.CurrentVersion} (từ {updatedFrom}).");
+            }
+
+            _ = Task.Run(() => SelfUpdateApplier.CleanupAfterUpdateAsync(
+                e.Args,
+                updateService.UpdatesDirectory,
+                Environment.ProcessPath));
+
+            var mainWindow = new MainWindow(
+                _pairingManager!,
+                engineRouter,
+                voicevoxInstaller,
+                kokoroInstaller,
+                chinesePackInstaller,
+                appVersionInfo,
+                updateService,
+                ApplyUpdateAndRestartAsync);
 
             _ = Task.Run(async () =>
             {
@@ -104,11 +201,34 @@ public partial class App : Application
             });
 
             mainWindow.Show();
+            _ = mainWindow.StartAutoUpdateCheckAsync();
         }
         catch (Exception ex)
         {
             MessageBox.Show($"Không thể khởi chạy Flama Audio Service: {ex.Message}", "Lỗi khởi động", MessageBoxButton.OK, MessageBoxImage.Error);
         }
+    }
+
+    private static void ReleaseSingleInstanceMutex()
+    {
+        var mutex = _singleInstanceMutex;
+        _singleInstanceMutex = null;
+        if (mutex == null)
+        {
+            return;
+        }
+
+        try
+        {
+            mutex.ReleaseMutex();
+        }
+        catch { }
+
+        try
+        {
+            mutex.Dispose();
+        }
+        catch { }
     }
 
     protected override async void OnExit(ExitEventArgs e)
@@ -125,15 +245,8 @@ public partial class App : Application
             await _webApp.StopAsync();
             await _webApp.DisposeAsync();
         }
-        if (_singleInstanceMutex != null)
-        {
-            try
-            {
-                _singleInstanceMutex.ReleaseMutex();
-            }
-            catch {}
-            _singleInstanceMutex.Dispose();
-        }
+
+        ReleaseSingleInstanceMutex();
         base.OnExit(e);
     }
 }
