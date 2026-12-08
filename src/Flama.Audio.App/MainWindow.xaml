@@ -96,6 +96,7 @@
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
@@ -114,8 +115,9 @@
                 </MenuItem>
                 <MenuItem Header="❓ Trợ giúp (Help)">
                     <MenuItem Header="🌐 Trang chủ Flama Web" Click="OnOpenWebClicked"/>
+                    <MenuItem Header="🔄 Kiểm tra cập nhật..." Click="OnCheckUpdateClicked"/>
                     <Separator/>
-                    <MenuItem Header="ℹ️ Về Flama Audio MVP" Click="OnAboutClicked"/>
+                    <MenuItem Header="ℹ️ Về Flama Audio" Click="OnAboutClicked"/>
                 </MenuItem>
             </Menu>
         </DockPanel>
@@ -159,8 +161,27 @@
             </StackPanel>
         </Grid>
 
-        <!-- Row 2: Global Navigation Tabs (Cleaned to 3 main tabs) -->
-        <Border Grid.Row="2" Background="#FFFFFF" CornerRadius="10" Padding="6" Margin="0,0,0,14" BorderBrush="#E9DDD4" BorderThickness="1">
+        <!-- Row 2: Auto-Update Banner (Hidden by default) -->
+        <Border x:Name="UpdateBanner" Grid.Row="2" Background="#FFF3EB" CornerRadius="10" Padding="12,10" Margin="0,0,0,12" BorderBrush="#F59E0B" BorderThickness="1" Visibility="Collapsed">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
+                    <TextBlock x:Name="UpdateBannerTitle" Text="Có bản cập nhật mới" FontWeight="Bold" FontSize="12" Foreground="#B45309"/>
+                    <TextBlock x:Name="UpdateBannerDetail" Text="" FontSize="11" Foreground="#78350F" Margin="0,2,0,0"/>
+                    <ProgressBar x:Name="UpdateProgressBar" Height="4" Minimum="0" Maximum="100" Margin="0,6,0,0" Visibility="Collapsed" Foreground="{StaticResource FlamaBrandGradient}" Background="#FDE68A"/>
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="BtnApplyUpdate" Content="Cập nhật &amp; Khởi động lại" Click="OnApplyUpdateClicked" Style="{StaticResource FlamaPrimaryButtonStyle}" Padding="12,6" Margin="0,0,8,0" FontSize="11" Visibility="Collapsed"/>
+                    <Button x:Name="BtnDismissUpdate" Content="Để sau" Click="OnDismissUpdateClicked" Style="{StaticResource FlamaSecondaryButtonStyle}" Padding="10,6" FontSize="11"/>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- Row 3: Global Navigation Tabs (Cleaned to 3 main tabs) -->
+        <Border Grid.Row="3" Background="#FFFFFF" CornerRadius="10" Padding="6" Margin="0,0,0,14" BorderBrush="#E9DDD4" BorderThickness="1">
             <Grid>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
@@ -174,16 +195,16 @@
             </Grid>
         </Border>
 
-        <!-- Row 3: View Title / Status Banner -->
-        <Border Grid.Row="3" Background="#FFF3EB" CornerRadius="8" Padding="12,8" Margin="0,0,0,14" BorderBrush="#FEA46B" BorderThickness="1">
+        <!-- Row 4: View Title / Status Banner -->
+        <Border Grid.Row="4" Background="#FFF3EB" CornerRadius="8" Padding="12,8" Margin="0,0,0,14" BorderBrush="#FEA46B" BorderThickness="1">
             <Grid>
                 <TextBlock x:Name="ViewTitleTextBlock" Text="Quản lý giọng đọc phát âm" FontWeight="Bold" FontSize="12" Foreground="#E05C07" VerticalAlignment="Center"/>
                 <Button x:Name="BtnBackToList" Content="← Quay lại danh sách" Click="OnBackToListClicked" Style="{StaticResource FlamaSecondaryButtonStyle}" HorizontalAlignment="Right" Visibility="Collapsed" Padding="8,3" FontSize="11"/>
             </Grid>
         </Border>
 
-        <!-- Row 4: Dynamic Views Container -->
-        <Grid Grid.Row="4">
+        <!-- Row 5: Dynamic Views Container -->
+        <Grid Grid.Row="5">
 
             <!-- VIEW 1: Installed Engines List -->
             <ScrollViewer x:Name="ViewInstalledEngines" VerticalScrollBarVisibility="Auto" Visibility="Visible">
@@ -497,8 +518,8 @@
         </Grid>
 
         <!-- Footer -->
-        <Grid Grid.Row="5" Margin="0,14,0,0">
-            <TextBlock Text="Flama Audio v1.2.0 • Multi-Engine Supervisor • .NET 8 LTS" FontSize="11" Foreground="#6B625C" HorizontalAlignment="Center"/>
+        <Grid Grid.Row="6" Margin="0,14,0,0">
+            <TextBlock x:Name="FooterVersionTextBlock" Text="Flama Audio v1.3.0 • Multi-Engine Supervisor • .NET 8 LTS" FontSize="11" Foreground="#6B625C" HorizontalAlignment="Center"/>
         </Grid>
     </Grid>
 </Window>

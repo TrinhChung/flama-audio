@@ -27,7 +27,7 @@ jobs:
 
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
-      PRODUCTION_DOWNLOAD_URL: ${{ vars.FLAMA_AUDIO_PRODUCTION_DOWNLOAD_URL }}
+      PRODUCTION_DOWNLOAD_URL: ${{ vars.FLAMA_AUDIO_PRODUCTION_DOWNLOAD_URL || 'https://api.flama.vn/api/download/flama-audio' }}
       WINDOWS_SIGNING_TIMESTAMP_URL: ${{ vars.WINDOWS_SIGNING_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
 
     steps:
@@ -55,6 +55,9 @@ jobs:
           if ($tagCommit -ne $checkoutCommit) {
             throw "Checked-out commit does not match $env:RELEASE_TAG."
           }
+
+          $releaseVersion = $env:RELEASE_TAG -replace '^(?:flama-audio-)?v', ''
+          "RELEASE_VERSION=$releaseVersion" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Setup .NET SDK
         uses: actions/setup-dotnet@v4
@@ -122,6 +125,10 @@ jobs:
           if ($versionInfo.LegalCopyright -ne "Copyright © Flama") {
             throw "Unexpected LegalCopyright: $($versionInfo.LegalCopyright)"
           }
+          $productSemVer = ($versionInfo.ProductVersion -split '\+')[0].Trim()
+          if ($productSemVer -ne $env:RELEASE_VERSION) {
+            throw "ProductVersion '$($versionInfo.ProductVersion)' does not match release version '$($env:RELEASE_VERSION)'."
+          }
 
           $initialHash = (Get-FileHash -LiteralPath $releasePath -Algorithm SHA256).Hash
           "SIGNED_EXE_SHA256=$initialHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
@@ -188,11 +195,17 @@ jobs:
           $zipPath = Join-Path $releaseDirectory "FlamaAudio-Portable-win-x64.zip"
           $exeChecksumPath = "$exePath.sha256"
           $zipChecksumPath = "$zipPath.sha256"
+          $manifestPath = Join-Path $releaseDirectory "latest.json"
 
           $currentExeHash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash
           if ($currentExeHash -ne $env:SIGNED_EXE_SHA256) {
             throw "The EXE changed after Authenticode signing."
           }
+
+          $exeSizeBytes = [int64](Get-Item -LiteralPath $exePath).Length
+          $lowerExeHash = $currentExeHash.ToLowerInvariant()
+          "EXPECTED_EXE_SIZE=$exeSizeBytes" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "EXPECTED_EXE_SHA256_LOWER=$lowerExeHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
           Compress-Archive -LiteralPath $exePath -DestinationPath $zipPath -CompressionLevel Optimal
           $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash
@@ -200,6 +213,22 @@ jobs:
           # coreutils < 9 (Ubuntu 22.04, the download server) rejects as a missing "file\r".
           [IO.File]::WriteAllText((Join-Path (Get-Location) $exeChecksumPath), "$currentExeHash *FlamaAudio-Portable.exe`n", [Text.Encoding]::ASCII)
           [IO.File]::WriteAllText((Join-Path (Get-Location) $zipChecksumPath), "$zipHash *FlamaAudio-Portable-win-x64.zip`n", [Text.Encoding]::ASCII)
+
+          $baseDownloadUrl = $env:PRODUCTION_DOWNLOAD_URL.TrimEnd('/')
+          $manifestPayload = [ordered]@{
+            name         = "Flama Audio"
+            version      = $env:RELEASE_VERSION
+            tag          = $env:RELEASE_TAG
+            platform     = "win-x64"
+            filename     = "FlamaAudio-Portable.exe"
+            download_url = "${baseDownloadUrl}?v=$($env:RELEASE_VERSION)"
+            latest_url   = $baseDownloadUrl
+            sha256       = $lowerExeHash
+            size_bytes   = $exeSizeBytes
+            published_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          }
+          $manifestJson = (($manifestPayload | ConvertTo-Json -Depth 4) -replace "`r?`n", "`n") + "`n"
+          [IO.File]::WriteAllText((Join-Path (Get-Location) $manifestPath), $manifestJson, [Text.UTF8Encoding]::new($false))
 
           @"
           FlamaAudio portable Windows x64 release.
@@ -246,7 +275,8 @@ jobs:
             (Join-Path $releaseDirectory "FlamaAudio-Portable.exe"),
             (Join-Path $releaseDirectory "FlamaAudio-Portable.exe.sha256"),
             (Join-Path $releaseDirectory "FlamaAudio-Portable-win-x64.zip"),
-            (Join-Path $releaseDirectory "FlamaAudio-Portable-win-x64.zip.sha256")
+            (Join-Path $releaseDirectory "FlamaAudio-Portable-win-x64.zip.sha256"),
+            (Join-Path $releaseDirectory "latest.json")
           )
           $notesPath = Join-Path $releaseDirectory "RELEASE_NOTES.md"
 
@@ -334,6 +364,7 @@ jobs:
             scp -P $env:SSH_PORT -o BatchMode=yes -o StrictHostKeyChecking=accept-new -i $keyFile `
               "publish/release/FlamaAudio-Portable.exe" `
               "publish/release/FlamaAudio-Portable.exe.sha256" `
+              "publish/release/latest.json" `
               "${remote}:$env:REMOTE_STAGE_DIRECTORY/"
             if ($LASTEXITCODE -ne 0) { throw "Failed to upload signed FlamaAudio artifacts." }
 
@@ -341,23 +372,30 @@ jobs:
               'set -eu',
               "stage_directory='$env:REMOTE_STAGE_DIRECTORY'",
               "expected_hash='$env:SIGNED_EXE_SHA256'",
+              "expected_lower_hash='$env:EXPECTED_EXE_SHA256_LOWER'",
+              "expected_version='$env:RELEASE_VERSION'",
+              "expected_size='$env:EXPECTED_EXE_SIZE'",
               'cleanup() { rm -rf -- "$stage_directory"; }',
               'trap cleanup EXIT',
               'cd "$stage_directory"',
               'sha256sum -c FlamaAudio-Portable.exe.sha256',
+              'python3 -c "import json, sys; d = json.load(open(''latest.json'', encoding=''utf-8'')); assert d[''sha256''] == sys.argv[1] and d[''version''] == sys.argv[2] and int(d[''size_bytes'']) == int(sys.argv[3])" "$expected_lower_hash" "$expected_version" "$expected_size"',
               'if id -u flama >/dev/null 2>&1; then',
               '  install -d -m 755 -o flama -g flama /var/lib/flama/downloads',
               '  install -m 644 -o flama -g flama FlamaAudio-Portable.exe /var/lib/flama/downloads/FlamaAudio-Portable.exe.new',
               '  install -m 644 -o flama -g flama FlamaAudio-Portable.exe.sha256 /var/lib/flama/downloads/FlamaAudio-Portable.exe.sha256.new',
+              '  install -m 644 -o flama -g flama latest.json /var/lib/flama/downloads/latest.json.new',
               'else',
               '  install -d -m 755 /var/lib/flama/downloads',
               '  install -m 644 FlamaAudio-Portable.exe /var/lib/flama/downloads/FlamaAudio-Portable.exe.new',
               '  install -m 644 FlamaAudio-Portable.exe.sha256 /var/lib/flama/downloads/FlamaAudio-Portable.exe.sha256.new',
+              '  install -m 644 latest.json /var/lib/flama/downloads/latest.json.new',
               'fi',
               'actual_hash="$(sha256sum /var/lib/flama/downloads/FlamaAudio-Portable.exe.new | awk ''{print toupper($1)}'')"',
               'test "$actual_hash" = "$expected_hash"',
               'mv -f /var/lib/flama/downloads/FlamaAudio-Portable.exe.new /var/lib/flama/downloads/FlamaAudio-Portable.exe',
               'mv -f /var/lib/flama/downloads/FlamaAudio-Portable.exe.sha256.new /var/lib/flama/downloads/FlamaAudio-Portable.exe.sha256',
+              'mv -f /var/lib/flama/downloads/latest.json.new /var/lib/flama/downloads/latest.json',
               'final_hash="$(sha256sum /var/lib/flama/downloads/FlamaAudio-Portable.exe | awk ''{print toupper($1)}'')"',
               'test "$final_hash" = "$expected_hash"'
             ) -join "`n"
@@ -422,4 +460,30 @@ jobs:
           $publishedHash = ((Get-Content -LiteralPath $downloadedChecksumPath -Raw).Trim() -split '\s+')[0].ToUpperInvariant()
           if ($publishedHash -ne $env:SIGNED_EXE_SHA256) {
             throw "Production SHA-256 metadata does not match the signed release."
+          }
+
+          $manifestUrl = "$($env:PRODUCTION_DOWNLOAD_URL.TrimEnd('/'))/latest.json"
+          $manifestHeadersPath = Join-Path $env:RUNNER_TEMP "flama-audio-manifest-headers.txt"
+          $manifestBodyPath = Join-Path $env:RUNNER_TEMP "flama-audio-latest.json"
+          $manifestVerified = $false
+          foreach ($attempt in 1..10) {
+            curl.exe --fail --silent --show-error --location --max-redirs 0 `
+              --dump-header $manifestHeadersPath `
+              --output $manifestBodyPath `
+              $manifestUrl
+            if ($LASTEXITCODE -eq 0) {
+              $manifestHeaders = Get-Content -LiteralPath $manifestHeadersPath -Raw
+              $manifestData = Get-Content -LiteralPath $manifestBodyPath -Raw -Encoding UTF8 | ConvertFrom-Json
+              if ($manifestHeaders -match '(?im)^Content-Type:\s*application/json' -and
+                  [string]$manifestData.version -eq $env:RELEASE_VERSION -and
+                  [string]$manifestData.sha256 -eq $env:EXPECTED_EXE_SHA256_LOWER -and
+                  [int64]$manifestData.size_bytes -eq [int64]$env:EXPECTED_EXE_SIZE) {
+                $manifestVerified = $true
+                break
+              }
+            }
+            Start-Sleep -Seconds 5
+          }
+          if (-not $manifestVerified) {
+            throw "Production latest.json manifest did not match signed release v$($env:RELEASE_VERSION)."
           }

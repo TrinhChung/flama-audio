@@ -2,7 +2,8 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
-using System.Media;
+using System.Media;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -20,30 +21,50 @@ public partial class MainWindow : Window
     private readonly IEngineRouter? _engineRouter;
     private readonly VoicevoxEngineInstaller? _voicevoxInstaller;
     private readonly KokoroEngineInstaller? _kokoroInstaller;
-    private readonly ChinesePackInstaller? _chinesePackInstaller;
-
-    private string _currentDetailEngineId = "voicevox";
-    private bool _isPopulatingLanguages = false;
-    private MediaPlayer? _mediaPlayer;
-    private static System.Collections.Generic.List<(string Content, string Tag)>? _cachedEdgeTtsLocales;
-
-    public MainWindow()
-    {
-        InitializeComponent();
-    }
-
-    public MainWindow(
-        IPairingManager pairingManager,
-        IEngineRouter engineRouter,
-        VoicevoxEngineInstaller voicevoxInstaller,
-        KokoroEngineInstaller kokoroInstaller,
-        ChinesePackInstaller? chinesePackInstaller = null) : this()
-    {
-        _pairingManager = pairingManager;
-        _engineRouter = engineRouter;
-        _voicevoxInstaller = voicevoxInstaller;
-        _kokoroInstaller = kokoroInstaller;
-        _chinesePackInstaller = chinesePackInstaller;
+    private readonly ChinesePackInstaller? _chinesePackInstaller;
+    private readonly AppVersionInfo _appVersionInfo;
+    private readonly AppUpdateService? _updateService;
+    private readonly Func<Task<bool>>? _applyUpdateAndRestartAsync;
+
+    private string _currentDetailEngineId = "voicevox";
+    private bool _isPopulatingLanguages = false;
+    private bool _updateBannerDismissed = false;
+    private CancellationTokenSource? _updateCheckCts;
+    private MediaPlayer? _mediaPlayer;
+    private static System.Collections.Generic.List<(string Content, string Tag)>? _cachedEdgeTtsLocales;
+
+    public MainWindow()
+    {
+        _appVersionInfo = new AppVersionInfo();
+        InitializeComponent();
+    }
+
+    public MainWindow(
+        IPairingManager pairingManager,
+        IEngineRouter engineRouter,
+        VoicevoxEngineInstaller voicevoxInstaller,
+        KokoroEngineInstaller kokoroInstaller,
+        ChinesePackInstaller? chinesePackInstaller = null,
+        AppVersionInfo? appVersionInfo = null,
+        AppUpdateService? updateService = null,
+        Func<Task<bool>>? applyUpdateAndRestartAsync = null) : this()
+    {
+        _pairingManager = pairingManager;
+        _engineRouter = engineRouter;
+        _voicevoxInstaller = voicevoxInstaller;
+        _kokoroInstaller = kokoroInstaller;
+        _chinesePackInstaller = chinesePackInstaller;
+        _appVersionInfo = appVersionInfo ?? new AppVersionInfo();
+        _updateService = updateService;
+        _applyUpdateAndRestartAsync = applyUpdateAndRestartAsync;
+
+        FooterVersionTextBlock.Text = $"Flama Audio v{_appVersionInfo.CurrentVersion} • Multi-Engine Supervisor • .NET 8 LTS";
+
+        if (_updateService != null)
+        {
+            _updateService.StatusChanged += OnUpdateServiceStatusChanged;
+            ApplyUpdateStatusToUi(_updateService.CurrentStatus);
+        }
 
         if (_pairingManager != null)
         {
@@ -165,10 +186,172 @@ public partial class MainWindow : Window
         }
     }
 
-    private void OnAboutClicked(object sender, RoutedEventArgs e)
-    {
-        MessageBox.Show(
-            "Flama Audio Local Service v1.2.0\n\n" +
+    public async Task StartAutoUpdateCheckAsync()
+    {
+        if (_updateService == null)
+        {
+            return;
+        }
+
+        try
+        {
+            _updateCheckCts?.Cancel();
+            _updateCheckCts?.Dispose();
+            _updateCheckCts = new CancellationTokenSource();
+            await _updateService.CheckAndDownloadUpdateAsync(userInitiated: false, _updateCheckCts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            AppLogStore.Instance.AddLog(LogSeverity.Warning, "Updater", $"Kiểm tra cập nhật nền thất bại: {ex.Message}");
+        }
+    }
+
+    private async void OnCheckUpdateClicked(object sender, RoutedEventArgs e)
+    {
+        if (_updateService == null)
+        {
+            return;
+        }
+
+        _updateBannerDismissed = false;
+        try
+        {
+            _updateCheckCts?.Cancel();
+            _updateCheckCts?.Dispose();
+            _updateCheckCts = new CancellationTokenSource();
+            var status = await _updateService.CheckAndDownloadUpdateAsync(userInitiated: true, _updateCheckCts.Token);
+            if (status.Stage == AppUpdateStage.UpToDate)
+            {
+                MessageBox.Show(
+                    $"Bạn đang dùng phiên bản mới nhất (Flama Audio v{_appVersionInfo.CurrentVersion}).",
+                    "Kiểm tra cập nhật",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+            }
+            else if (status.Stage == AppUpdateStage.Error)
+            {
+                MessageBox.Show(
+                    $"Không thể kiểm tra cập nhật lúc này.\n\n{status.Detail}",
+                    "Kiểm tra cập nhật",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(
+                $"Không thể kiểm tra cập nhật: {ex.Message}",
+                "Kiểm tra cập nhật",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+        }
+    }
+
+    private async void OnApplyUpdateClicked(object sender, RoutedEventArgs e)
+    {
+        if (_applyUpdateAndRestartAsync == null)
+        {
+            return;
+        }
+
+        BtnApplyUpdate.IsEnabled = false;
+        try
+        {
+            bool started = await _applyUpdateAndRestartAsync();
+            if (!started)
+            {
+                BtnApplyUpdate.IsEnabled = true;
+            }
+        }
+        catch (Exception ex)
+        {
+            BtnApplyUpdate.IsEnabled = true;
+            MessageBox.Show(
+                $"Không thể khởi chạy quá trình cập nhật: {ex.Message}",
+                "Lỗi cập nhật",
+                MessageBoxButton.OK,
+                MessageBoxImage.Error);
+        }
+    }
+
+    private void OnDismissUpdateClicked(object sender, RoutedEventArgs e)
+    {
+        _updateBannerDismissed = true;
+        UpdateBanner.Visibility = Visibility.Collapsed;
+    }
+
+    private void OnUpdateServiceStatusChanged(object? sender, AppUpdateStatus status)
+    {
+        Dispatcher.BeginInvoke(() => ApplyUpdateStatusToUi(status));
+    }
+
+    private void ApplyUpdateStatusToUi(AppUpdateStatus status)
+    {
+        if (UpdateBanner == null)
+        {
+            return;
+        }
+
+        switch (status.Stage)
+        {
+            case AppUpdateStage.Downloading:
+                if (_updateBannerDismissed) return;
+                UpdateBannerTitle.Text = string.IsNullOrWhiteSpace(status.Message)
+                    ? $"Đang tải bản cập nhật v{status.LatestVersion}..."
+                    : status.Message;
+                UpdateBannerDetail.Text = status.Detail;
+                UpdateProgressBar.Visibility = Visibility.Visible;
+                UpdateProgressBar.IsIndeterminate = status.Percent < 0;
+                if (status.Percent >= 0)
+                {
+                    UpdateProgressBar.Value = Math.Clamp(status.Percent, 0, 100);
+                }
+                BtnApplyUpdate.Visibility = Visibility.Collapsed;
+                UpdateBanner.Visibility = Visibility.Visible;
+                break;
+
+            case AppUpdateStage.Verifying:
+                if (_updateBannerDismissed) return;
+                UpdateBannerTitle.Text = status.Message;
+                UpdateBannerDetail.Text = status.Detail;
+                UpdateProgressBar.Visibility = Visibility.Visible;
+                UpdateProgressBar.IsIndeterminate = true;
+                BtnApplyUpdate.Visibility = Visibility.Collapsed;
+                UpdateBanner.Visibility = Visibility.Visible;
+                break;
+
+            case AppUpdateStage.ReadyToApply:
+                UpdateBannerTitle.Text = status.Message;
+                UpdateBannerDetail.Text = string.IsNullOrWhiteSpace(status.Detail)
+                    ? "Nhấn để tự động thay thế bản mới và khởi động lại."
+                    : $"{status.Detail} • Nhấn để tự động cài đặt và khởi động lại.";
+                UpdateProgressBar.Visibility = Visibility.Collapsed;
+                BtnApplyUpdate.IsEnabled = true;
+                BtnApplyUpdate.Visibility = Visibility.Visible;
+                if (!_updateBannerDismissed)
+                {
+                    UpdateBanner.Visibility = Visibility.Visible;
+                }
+                break;
+
+            default:
+                UpdateProgressBar.Visibility = Visibility.Collapsed;
+                BtnApplyUpdate.Visibility = Visibility.Collapsed;
+                UpdateBanner.Visibility = Visibility.Collapsed;
+                break;
+        }
+    }
+
+    private void OnAboutClicked(object sender, RoutedEventArgs e)
+    {
+        MessageBox.Show(
+            $"Flama Audio Local Service v{_appVersionInfo.CurrentVersion}\n\n" +
             "Trợ lý tổng hợp phát âm đa ngôn ngữ cho hệ sinh thái Flama.\n" +
             "• Tiếng Nhật: VOICEVOX Engine (Port 50021)\n" +
             "• Tiếng Anh & Trung: Kokoro-82M Neural Engine (C# Native + ONNX Runtime CPU)\n" +
@@ -960,8 +1143,18 @@ public partial class MainWindow : Window
         }
     }
 
-    protected override void OnClosed(EventArgs e)
-    {
+    protected override void OnClosed(EventArgs e)
+    {
+        if (_updateService != null)
+        {
+            _updateService.StatusChanged -= OnUpdateServiceStatusChanged;
+        }
+        try
+        {
+            _updateCheckCts?.Cancel();
+            _updateCheckCts?.Dispose();
+        }
+        catch { }
         try
         {
             _mediaPlayer?.Stop();
